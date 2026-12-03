@@ -1,0 +1,180 @@
+# Public CI runner for a private suite. Everything private goes in and out as age ciphertext.
+# IN: the `payload` input is encrypted to a key only this repo's secret RUNNER_AGE_KEY can open.
+# OUT: the suite log and result are encrypted to the public key in keys/results.age.pub and pushed to a private repo.
+# Nothing the suite prints reaches this log: its output is redirected into a file that is encrypted.
+name: ccu job
+run-name: job/${{ inputs.id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      id:
+        description: opaque job id
+        required: true
+      payload:
+        description: age ciphertext, base64
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: ccu-job-${{ inputs.id }}
+  cancel-in-progress: false
+
+jobs:
+  job:
+    name: job
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    env:
+      ID: ${{ inputs.id }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Start
+        run: |
+          set -eu
+          date +%s > "${RUNNER_TEMP:?}/start"
+          mkdir -p "$RUNNER_TEMP/priv"
+          : > "$RUNNER_TEMP/priv/all.log"
+
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b
+        with:
+          python-version: '3.11.9'
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.11.0'
+
+      - name: Public files
+        run: |
+          set -eu
+          git init -q "$RUNNER_TEMP/pub"
+          git -C "$RUNNER_TEMP/pub" fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_WORKFLOW_SHA" >/dev/null 2>&1
+          git -C "$RUNNER_TEMP/pub" checkout -q --detach FETCH_HEAD >/dev/null 2>&1
+          git -C "$RUNNER_TEMP/pub" rev-parse "HEAD:.github/workflows/ccu-job.yml" > "$RUNNER_TEMP/wf_blob"
+          git -C "$RUNNER_TEMP/pub" rev-parse "HEAD:requirements.lock" > "$RUNNER_TEMP/req_blob"
+          (sudo apt-get install -y -qq age >/dev/null 2>&1 || (sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq age >/dev/null 2>&1))
+          age --version >/dev/null
+
+      - name: Decrypt input
+        env:
+          PAYLOAD: ${{ inputs.payload }}
+          RUNNER_AGE_KEY: ${{ secrets.RUNNER_AGE_KEY }}
+        run: |
+          set -eu
+          p="$RUNNER_TEMP/priv"
+          umask 077
+          printf '%s\n' "$RUNNER_AGE_KEY" > "$p/runner.key"
+          printf '%s' "$PAYLOAD" | base64 -d > "$p/payload.age"
+          age -d -i "$p/runner.key" -o "$p/payload.json" "$p/payload.age" >/dev/null 2>&1 || { echo "input did not decrypt"; exit 1; }
+          rm -f "$p/runner.key"
+          jq -er '.cand' "$p/payload.json" > "$p/cand"
+          jq -er '.nonce' "$p/payload.json" > "$p/nonce"
+          jq -er '.only' "$p/payload.json" > "$p/only"
+          cand=$(cat "$p/cand"); nonce=$(cat "$p/nonce"); only=$(cat "$p/only")
+          [[ "$cand" =~ ^[0-9a-f]{40}$ ]] || { echo "bad cand"; exit 1; }
+          [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || { echo "bad nonce"; exit 1; }
+          if [ -n "$only" ] && ! printf '%s' "$only" | grep -Eq '^[A-Za-z0-9._ -]+$'; then echo "bad only"; exit 1; fi
+          echo "input decrypted: $(wc -c < "$p/payload.json") bytes"
+
+      - name: Fetch candidate
+        env:
+          CCU_READ_KEY: ${{ secrets.CCU_READ_KEY }}
+        run: |
+          set -u
+          p="$RUNNER_TEMP/priv"
+          umask 077
+          printf '%s\n' "$CCU_READ_KEY" > "$p/read.key"
+          export GIT_SSH_COMMAND="ssh -i $p/read.key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$p/kh"
+          cand=$(cat "$p/cand")
+          rm -rf "$RUNNER_TEMP/ccu"; git init -q "$RUNNER_TEMP/ccu"
+          ok=0
+          for i in 1 2 3; do
+            if git -C "$RUNNER_TEMP/ccu" fetch -q --depth=50 "git@github.com:MarcBittner/claude-code-utilities.git" "$cand" >>"$p/all.log" 2>&1; then ok=1; break; fi
+            sleep $((i * 5))
+          done
+          rm -f "$p/read.key"
+          [ "$ok" = 1 ] || { echo "candidate fetch failed"; exit 1; }
+          git -C "$RUNNER_TEMP/ccu" checkout -q -f --detach "$cand" >>"$p/all.log" 2>&1
+          echo "candidate fetched"
+
+      - name: Install
+        run: |
+          set -u
+          p="$RUNNER_TEMP/priv"
+          if timeout 150 python3 -m pip install --quiet --require-hashes --only-binary=:all: --no-deps -r "$RUNNER_TEMP/pub/requirements.lock" >>"$p/all.log" 2>&1; then echo "requirements installed"; else echo "requirements install failed"; exit 1; fi
+          jq -nc --arg py "$(python3 -c 'import platform;print(platform.python_version())')" --arg node "$(node --version | sed 's/^v//')" '{python:$py,node:$node}' > "$p/pins.json"
+
+      - name: Run suite
+        run: |
+          set -u
+          p="$RUNNER_TEMP/priv"
+          cd "$RUNNER_TEMP/ccu"
+          git config --global user.email "ci@example.invalid"
+          git config --global user.name "ccu CI"
+          git config --global init.defaultBranch main
+          start=$(cat "$RUNNER_TEMP/start")
+          budget=$(( start + 780 - $(date +%s) ))
+          [ "$budget" -gt 30 ] || budget=30
+          id="$ID"
+          printf 'CCU-JOB id=%s nonce=%s cand=%s job=public\n' "$id" "$(cat "$p/nonce")" "$(cat "$p/cand")" > "$p/suite.log"
+          set +e
+          CCU_SHARD_BUDGET="$budget" CCU_TEST_ONLY="$(cat "$p/only")" \
+            timeout --kill-after=10 "$((budget + 20))" bash tests/run-all-tests.sh >> "$p/suite.log" 2>&1
+          rc=$?
+          echo "$rc" > "$p/suite_rc"
+          sed 's/\x1b\[[0-9;]*m//g' "$p/suite.log" | grep -E '^(Total Suites|Passed|Failed):' | sed 's/[^A-Za-z0-9: ]//g' | tr -s ' ' || true
+          echo "suite exit code: $rc"
+          exit 0
+
+      - name: Encrypt and publish
+        if: always()
+        env:
+          RESULTS_WRITE_KEY: ${{ secrets.RESULTS_WRITE_KEY }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -u
+          p="$RUNNER_TEMP/priv"
+          umask 077
+          id="$ID"
+          [[ "$id" =~ ^[0-9]{9,11}-[0-9a-f]{8}$ ]] || { echo "bad id"; exit 1; }
+          [ -f "$p/suite.log" ] || { printf 'CCU-JOB id=%s nonce=none cand=none job=public\n' "$id" > "$p/suite.log"; cat "$p/all.log" >> "$p/suite.log" 2>/dev/null; }
+          rc=$(cat "$p/suite_rc" 2>/dev/null || echo 99)
+          cand=$(cat "$p/cand" 2>/dev/null || echo none)
+          nonce=$(cat "$p/nonce" 2>/dev/null || echo none)
+          only=$(cat "$p/only" 2>/dev/null || echo "")
+          rb='{}'; tree=""
+          if [ -d "$RUNNER_TEMP/ccu/.git" ] && [ "$cand" != none ]; then
+            T=$(git -C "$RUNNER_TEMP/ccu" rev-parse "HEAD^{tree}" 2>/dev/null || true); tree="$T"
+            for f in tests/run-all-tests.sh tests/test-framework.sh tests/hermetic-exempt.txt; do
+              rb=$(printf '%s' "$rb" | jq -c --arg f "$f" --arg b "$(git -C "$RUNNER_TEMP/ccu" rev-parse "$T:$f" 2>/dev/null || true)" '. + {($f): $b}')
+            done
+          fi
+          [ -s "$p/pins.json" ] || echo '{}' > "$p/pins.json"
+          out="$RUNNER_TEMP/bundle"; rm -rf "$out"; mkdir -p "$out/out"
+          cp "$p/suite.log" "$out/out/suite.log"
+          jq -n --arg id "$id" --arg kind ccu-job --arg c "$([ "$rc" = 0 ] && echo success || echo failure)" --arg rid "$RUN_ID" \
+            --arg url "$RUN_URL" --arg fin "$(date -u +%FT%TZ)" --argjson rc "$rc" \
+            --arg sha "$(sha256sum "$out/out/suite.log" | cut -d' ' -f1)" --arg tree "$tree" --arg cand "$cand" --arg nonce "$nonce" \
+            --arg only "$only" --argjson rb "$rb" --arg wf "$(cat "$RUNNER_TEMP/wf_blob" 2>/dev/null)" \
+            --arg req "$(cat "$RUNNER_TEMP/req_blob" 2>/dev/null)" --slurpfile pins "$p/pins.json" \
+            '{id:$id,kind:$kind,conclusion:$c,suite_rc:$rc,run_id:$rid,run_url:$url,finished:$fin,tree:$tree,cand:$cand,nonce:$nonce,
+              only:$only,runner_blobs:$rb,wf_blob:$wf,files:{requirements:$req},log_sha256:$sha,pins:$pins[0],manifest:{}}' > "$out/result.json"
+          res="$RUNNER_TEMP/results-repo"; rm -rf "$res"; git init -q "$res"
+          tar -C "$out" -cf - result.json out | age -r "$(cat "$RUNNER_TEMP/pub/keys/results.age.pub")" -o "$res/bundle.tar.age"
+          echo "encrypted $(wc -c < "$res/bundle.tar.age") bytes"
+          printf '%s\n' "$RESULTS_WRITE_KEY" > "$p/write.key"
+          export GIT_SSH_COMMAND="ssh -i $p/write.key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$p/kh"
+          git -C "$res" add bundle.tar.age >/dev/null 2>&1
+          git -C "$res" -c user.name="ccu CI" -c user.email="ci@example.invalid" commit -q -m "r" >/dev/null 2>&1
+          ok=0
+          for i in 1 2 3; do
+            if git -C "$res" push -q "git@github.com:MarcBittner/ccu-ci-results.git" "HEAD:refs/heads/results/ccu-job/$id" >/dev/null 2>&1; then ok=1; break; fi
+            sleep $((i * 5))
+          done
+          rm -f "$p/write.key"
+          [ "$ok" = 1 ] && echo "result published" || { echo "result publish failed"; exit 1; }
